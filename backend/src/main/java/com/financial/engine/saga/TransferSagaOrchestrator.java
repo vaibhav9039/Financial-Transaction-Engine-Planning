@@ -91,7 +91,7 @@ public class TransferSagaOrchestrator {
                 .simulateFailureStep(request.getSimulateFailureStep())
                 .build();
 
-        eventEmitterService.emitSagaEvent(event);
+        emitSagaLifecycleEvent(event);
         
         // Trigger Saga Steps
         processNextSagaStep(event);
@@ -119,7 +119,7 @@ public class TransferSagaOrchestrator {
                     accountService.reserveFunds(event.getSourceAccountId(), event.getSourceAmount());
                     updateSagaState(event.getSagaId(), SagaStatus.FUNDS_RESERVED, null);
                     event.setEventType(SagaStatus.FUNDS_RESERVED);
-                    eventEmitterService.emitSagaEvent(event);
+                    emitSagaLifecycleEvent(event);
                 } catch (Exception ex) {
                     handleSagaFailure(event, "Fund reservation failed: " + ex.getMessage());
                     return;
@@ -138,7 +138,7 @@ public class TransferSagaOrchestrator {
 
                 updateSagaState(event.getSagaId(), SagaStatus.RISK_APPROVED, null);
                 event.setEventType(SagaStatus.RISK_APPROVED);
-                eventEmitterService.emitSagaEvent(event);
+                emitSagaLifecycleEvent(event);
             }
 
             // Step 3: Double-Entry Ledger Posting (ACID)
@@ -170,7 +170,7 @@ public class TransferSagaOrchestrator {
 
                     updateSagaState(event.getSagaId(), SagaStatus.LEDGER_POSTED, null);
                     event.setEventType(SagaStatus.LEDGER_POSTED);
-                    eventEmitterService.emitSagaEvent(event);
+                    emitSagaLifecycleEvent(event);
                 } catch (Exception ex) {
                     handleSagaFailure(event, "Ledger posting failed: " + ex.getMessage());
                     return;
@@ -182,7 +182,7 @@ public class TransferSagaOrchestrator {
                 log.info("SAGA [{}] STEP 4: Finalizing Saga and releasing holds...", event.getSagaId());
                 updateSagaState(event.getSagaId(), SagaStatus.COMPLETED, null);
                 event.setEventType(SagaStatus.COMPLETED);
-                eventEmitterService.emitSagaEvent(event);
+                emitSagaLifecycleEvent(event);
             }
 
         } catch (Exception e) {
@@ -197,7 +197,7 @@ public class TransferSagaOrchestrator {
         updateSagaState(event.getSagaId(), SagaStatus.REVERTING_FUNDS, reason);
         event.setEventType(SagaStatus.REVERTING_FUNDS);
         event.setFailureReason(reason);
-        eventEmitterService.emitSagaEvent(event);
+        emitSagaLifecycleEvent(event);
 
         // Compensating Step A: Reverse posted journal entry if it was created
         Optional<JournalEntry> postedEntry = journalEntryRepository.findByTransactionId(event.getTransactionId());
@@ -221,7 +221,43 @@ public class TransferSagaOrchestrator {
         // Finalize Compensation State
         updateSagaState(event.getSagaId(), SagaStatus.REVERTED, reason);
         event.setEventType(SagaStatus.REVERTED);
+        emitSagaLifecycleEvent(event);
+    }
+
+    /**
+     * Emits each Saga state transition to connected SSE clients and publishes an audit event to Kafka.
+     */
+    private void emitSagaLifecycleEvent(SagaEvent event) {
         eventEmitterService.emitSagaEvent(event);
+        try {
+            kafkaTemplate.send(KafkaConfig.SAGA_EVENTS_TOPIC, event.getSagaId(), event)
+                    .whenComplete((result, ex) -> {
+                        if (ex != null) {
+                            log.warn("Kafka publish skipped/failed for Saga [{}] ({}): {}",
+                                    event.getSagaId(), event.getEventType(), ex.getMessage());
+                        } else if (result != null) {
+                            log.debug("Published Saga [{}] ({}) to Kafka topic {} [partition {}]",
+                                    event.getSagaId(), event.getEventType(),
+                                    result.getRecordMetadata().topic(),
+                                    result.getRecordMetadata().partition());
+                        }
+                    });
+        } catch (Exception ex) {
+            log.warn("Kafka producer unavailable for Saga [{}]: {}", event.getSagaId(), ex.getMessage());
+        }
+    }
+
+    /**
+     * Consumes published Saga lifecycle events from Kafka for distributed audit logging.
+     */
+    @KafkaListener(
+            topics = KafkaConfig.SAGA_EVENTS_TOPIC,
+            groupId = "${spring.kafka.consumer.group-id:transaction-engine-group}",
+            autoStartup = "${app.kafka.listener-enabled:true}"
+    )
+    public void consumeSagaEvent(SagaEvent event) {
+        log.info("KAFKA CONSUMER [{}]: Saga [{}] transitioned to [{}] (TX: {})",
+                KafkaConfig.SAGA_EVENTS_TOPIC, event.getSagaId(), event.getEventType(), event.getTransactionId());
     }
 
     @Transactional

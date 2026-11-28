@@ -33,6 +33,8 @@ spring:
 
   kafka:
     bootstrap-servers: ${SPRING_KAFKA_BOOTSTRAP_SERVERS:localhost:29092}
+    admin:
+      auto-create: ${SPRING_KAFKA_ADMIN_AUTO_CREATE:true}
     consumer:
       group-id: transaction-engine-group
       auto-offset-reset: earliest
@@ -47,6 +49,8 @@ spring:
       missing-topics-fatal: false
 
 app:
+  kafka:
+    listener-enabled: ${APP_KAFKA_LISTENER_ENABLED:true}
   jwt:
     secret: ${JWT_SECRET:404E635266556A586E3272357538782F413F4428472B4B6250655368566D5971}
     expiration-ms: 86400000 # 24 Hours
